@@ -16,6 +16,7 @@ const envSchema = z.object({
   WORKER_HEARTBEAT_INTERVAL_MS: z.coerce.number().default(3000),
   REAPER_INTERVAL_MS: z.coerce.number().default(1000),
   DELAY_QUEUE_POLL_INTERVAL_MS: z.coerce.number().default(100),
+  STEPFORGE_API_KEY: z.string().optional(),
 });
 
 export type EnvConfig = z.infer<typeof envSchema>;
@@ -34,6 +35,7 @@ export function loadEnv(override?: Partial<EnvConfig>): EnvConfig {
     WORKER_HEARTBEAT_INTERVAL_MS: process.env.WORKER_HEARTBEAT_INTERVAL_MS,
     REAPER_INTERVAL_MS: process.env.REAPER_INTERVAL_MS,
     DELAY_QUEUE_POLL_INTERVAL_MS: process.env.DELAY_QUEUE_POLL_INTERVAL_MS,
+    STEPFORGE_API_KEY: process.env.STEPFORGE_API_KEY,
     ...override,
   });
 }

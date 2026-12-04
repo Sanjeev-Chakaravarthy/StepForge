@@ -129,7 +129,11 @@ export async function startRuntime(
     console.log(`[StepForge] Worker "${worker.workerId}" started.`);
 
     // 6. Start Hono HTTP Server
-    const app = createApp({ pool, redis });
+    const app = createApp({
+      pool,
+      redis,
+      ...(config.STEPFORGE_API_KEY ? { apiKey: config.STEPFORGE_API_KEY } : {}),
+    });
 
     let boundPort = config.PORT;
     server = await new Promise<ServerType>((resolve, reject) => {
