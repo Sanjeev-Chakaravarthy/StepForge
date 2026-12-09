@@ -41,7 +41,7 @@ services:
       PORT: 3000
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in the production environment}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379}
-      STEPFORGE_API_KEY: ${STEPFORGE_API_KEY:-}
+      STEPFORGE_API_KEY: ${STEPFORGE_API_KEY:?Set a strong STEPFORGE_API_KEY in the production environment}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     healthcheck:
