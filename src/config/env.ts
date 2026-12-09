@@ -16,13 +16,13 @@ const envSchema = z.object({
   WORKER_HEARTBEAT_INTERVAL_MS: z.coerce.number().default(3000),
   REAPER_INTERVAL_MS: z.coerce.number().default(1000),
   DELAY_QUEUE_POLL_INTERVAL_MS: z.coerce.number().default(100),
-  STEPFORGE_API_KEY: z.string().optional(),
+  STEPFORGE_API_KEY: z.string().min(32, 'STEPFORGE_API_KEY must be at least 32 characters').optional(),
 });
 
 export type EnvConfig = z.infer<typeof envSchema>;
 
 export function loadEnv(override?: Partial<EnvConfig>): EnvConfig {
-  return envSchema.parse({
+  const config = envSchema.parse({
     DATABASE_URL: process.env.DATABASE_URL,
     REDIS_URL: process.env.REDIS_URL,
     PORT: process.env.PORT,
@@ -38,4 +38,10 @@ export function loadEnv(override?: Partial<EnvConfig>): EnvConfig {
     STEPFORGE_API_KEY: process.env.STEPFORGE_API_KEY,
     ...override,
   });
+
+  if (config.NODE_ENV === 'production' && !config.STEPFORGE_API_KEY) {
+    throw new Error('STEPFORGE_API_KEY is required in production');
+  }
+
+  return config;
 }
