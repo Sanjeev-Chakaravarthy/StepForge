@@ -4,7 +4,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-stepforge}
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_USER: ${POSTGRES_USER:-stepforge}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the production environment}
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -39,7 +39,7 @@ services:
     environment:
       NODE_ENV: production
       PORT: 3000
-      DATABASE_URL: ${DATABASE_URL:-postgresql://postgres:postgres@postgres:5432/stepforge}
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in the production environment}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379}
       STEPFORGE_API_KEY: ${STEPFORGE_API_KEY:-}
     volumes:
