@@ -159,7 +159,7 @@ npm install
 
 ### 4. Start the Full Runtime (API + OutboxPoller + DelayQueue + LeaseReaper + Worker)
 ```bash
-DATABASE_URL=postgresql://postgres:postgres@localhost:5432/stepforge \
+DATABASE_URL=postgresql://stepforge:${POSTGRES_PASSWORD}@localhost:5432/stepforge \
 REDIS_URL=redis://localhost:6379 \
 npm run dev
 ```
