@@ -4,3 +4,11 @@ dist
 .env*
 coverage
 *.log
+tests
+experiments
+benchmarks
+*.md
+.DS_Store
+.github
+backups
+scripts

@@ -31,6 +31,7 @@ export interface StepForgeRuntime {
   app: ReturnType<typeof createApp>;
   server: ServerType;
   port: number;
+  shutdownTimeoutMs: number;
   pool: Pool;
   redis: Redis;
   workerRedis: Redis;
@@ -132,6 +133,7 @@ export async function startRuntime(
     const app = createApp({
       pool,
       redis,
+      isShuttingDown: () => isShuttingDown,
       ...(config.STEPFORGE_API_KEY ? { apiKey: config.STEPFORGE_API_KEY } : {}),
     });
 
@@ -163,17 +165,37 @@ export async function startRuntime(
           `[StepForge] Shutting down gracefully${signal ? ` (${signal})` : ''}...`
         );
 
-        await new Promise<void>((resolve) => {
-          server!.close(() => resolve());
+        const httpDrain = new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(httpDrainTimer);
+            resolve();
+          };
+          const httpDrainMs = Math.min(5000, config.SHUTDOWN_TIMEOUT_MS);
+          const httpDrainTimer = setTimeout(() => {
+            if ('closeAllConnections' in server! && typeof server.closeAllConnections === 'function') {
+              server.closeAllConnections();
+            }
+            finish();
+          }, httpDrainMs);
+          httpDrainTimer.unref?.();
+
+          server!.close(() => finish());
           if ('closeIdleConnections' in server! && typeof server.closeIdleConnections === 'function') {
             server.closeIdleConnections();
           }
         });
 
-        await poller!.stop();
-        await reaper!.stop();
+        await Promise.all([
+          httpDrain,
+          poller!.stop(),
+          reaper!.stop(),
+          delayQueue!.stop(),
+        ]);
+
         await worker!.stop();
-        await delayQueue!.stop();
 
         await pool.end();
         await closeRedisClient(workerRedis);
@@ -189,6 +211,7 @@ export async function startRuntime(
       app,
       server,
       port: boundPort,
+      shutdownTimeoutMs: config.SHUTDOWN_TIMEOUT_MS,
       pool,
       redis,
       workerRedis,
@@ -223,7 +246,7 @@ export async function bootstrap(): Promise<void> {
     const forceTimer = setTimeout(() => {
       console.error('[StepForge] Graceful shutdown timed out, forcing exit.');
       process.exit(1);
-    }, 10000);
+    }, runtime.shutdownTimeoutMs);
     forceTimer.unref();
 
     runtime

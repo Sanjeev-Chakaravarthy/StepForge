@@ -1,13 +1,25 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: '10m'
+    max-file: '3'
+
 services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    networks:
+      - backend
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-stepforge}
       POSTGRES_USER: ${POSTGRES_USER:-stepforge}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the production environment}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    cpus: 1.0
+    mem_limit: 512m
+    pids_limit: 128
+    logging: *default-logging
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-stepforge} -d $${POSTGRES_DB:-stepforge}']
       interval: 5s
@@ -17,9 +29,15 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    networks:
+      - backend
     command: ['redis-server', '--appendonly', 'yes']
     volumes:
       - redis_data:/data
+    cpus: 0.5
+    mem_limit: 256m
+    pids_limit: 64
+    logging: *default-logging
     healthcheck:
       test: ['CMD', 'redis-cli', 'ping']
       interval: 5s
@@ -29,27 +47,43 @@ services:
   stepforge:
     build: .
     restart: unless-stopped
+    stop_grace_period: 30s
+    networks:
+      - backend
+      - edge
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
     ports:
-      - '${PORT:-3000}:3000'
+      - '${BIND_ADDRESS:-127.0.0.1}:${PORT:-3000}:3000'
+    group_add:
+      - '${DOCKER_GID:-0}'
     environment:
       NODE_ENV: production
       PORT: 3000
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in the production environment}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379}
       STEPFORGE_API_KEY: ${STEPFORGE_API_KEY:?Set a strong STEPFORGE_API_KEY in the production environment}
+      SHUTDOWN_TIMEOUT_MS: ${SHUTDOWN_TIMEOUT_MS:-15000}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+    cpus: 1.0
+    mem_limit: 512m
+    pids_limit: 128
+    logging: *default-logging
     healthcheck:
       test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:3000/health >/dev/null || exit 1']
       interval: 15s
       timeout: 5s
       start_period: 15s
       retries: 3
+
+networks:
+  backend:
+    internal: true
+  edge:
 
 volumes:
   postgres_data:

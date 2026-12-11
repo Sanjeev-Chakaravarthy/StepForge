@@ -57,15 +57,21 @@ describe('StepForge - Slice 1 Integration Tests', () => {
     }
   });
 
-  describe('1. Migrations & Health Check', () => {
-    it('should respond with healthy status from /health', async () => {
-      const res = await app.request('/health');
-      expect(res.status).toBe(200);
+  describe('1. Migrations & Health/Readiness Checks', () => {
+    it('should respond with fast liveness from /health and dependency readiness from /ready', async () => {
+      const healthRes = await app.request('/health');
+      expect(healthRes.status).toBe(200);
+      const healthBody = (await healthRes.json()) as any;
+      expect(healthBody.status).toBe('ok');
+      expect(typeof healthBody.uptimeSeconds).toBe('number');
 
-      const body = (await res.json()) as any;
-      expect(body.status).toBe('ok');
-      expect(body.postgres).toBe(true);
-      expect(body.redis).toBe(true);
+      const readyRes = await app.request('/ready');
+      expect(readyRes.status).toBe(200);
+      const readyBody = (await readyRes.json()) as any;
+      expect(readyBody.status).toBe('ready');
+      expect(readyBody.ready).toBe(true);
+      expect(readyBody.postgres).toBe(true);
+      expect(readyBody.redis).toBe(true);
     });
 
     it('should have created all required tables, constraints and indexes', async () => {

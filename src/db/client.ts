@@ -6,12 +6,19 @@ export const Pool = pg.Pool;
 export type { PoolClient, QueryResult, QueryResultRow };
 
 export function createDbPool(connectionString?: string): pg.Pool {
-  return new pg.Pool({
+  const pool = new pg.Pool({
     connectionString: connectionString ?? process.env.DATABASE_URL,
     max: 20,
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 5000,
   });
+
+  // Prevent idle-client disconnects (e.g. Postgres restart) from crashing the process
+  pool.on('error', (err) => {
+    console.error('[StepForge] Postgres pool idle client error:', err.message);
+  });
+
+  return pool;
 }
 
 export async function withTransaction<T>(

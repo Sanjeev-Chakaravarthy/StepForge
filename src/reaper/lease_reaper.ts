@@ -24,13 +24,33 @@ export class LeaseReaper {
   private activeReapPromise: Promise<number> | null = null;
 
   constructor(pool: Pool, redis: Redis, options?: LeaseReaperOptions) {
+    const reaperIntervalMs = options?.reaperIntervalMs ?? 1000;
+    const batchSize = options?.batchSize ?? 20;
+    const baseDelayMs = options?.baseDelayMs ?? 500;
+    const maxDelayMs = options?.maxDelayMs ?? 10000;
+
+    if (!Number.isFinite(reaperIntervalMs) || reaperIntervalMs <= 0) {
+      throw new RangeError(`reaperIntervalMs must be > 0 (received ${reaperIntervalMs})`);
+    }
+    if (!Number.isFinite(batchSize) || batchSize <= 0) {
+      throw new RangeError(`batchSize must be > 0 (received ${batchSize})`);
+    }
+    if (!Number.isFinite(baseDelayMs) || baseDelayMs < 0) {
+      throw new RangeError(`baseDelayMs must be >= 0 (received ${baseDelayMs})`);
+    }
+    if (!Number.isFinite(maxDelayMs) || maxDelayMs < baseDelayMs) {
+      throw new RangeError(
+        `maxDelayMs (${maxDelayMs}) must be >= baseDelayMs (${baseDelayMs})`
+      );
+    }
+
     this.pool = pool;
     this.redis = redis;
     this.leaseManager = new RedisLeaseManager(redis);
-    this.reaperIntervalMs = options?.reaperIntervalMs ?? 1000;
-    this.batchSize = options?.batchSize ?? 20;
-    this.baseDelayMs = options?.baseDelayMs ?? 500;
-    this.maxDelayMs = options?.maxDelayMs ?? 10000;
+    this.reaperIntervalMs = reaperIntervalMs;
+    this.batchSize = batchSize;
+    this.baseDelayMs = baseDelayMs;
+    this.maxDelayMs = maxDelayMs;
   }
 
   public start(): void {

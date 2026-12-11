@@ -84,6 +84,40 @@ describe('StepForge - Slice 2 Integration Tests', () => {
       const r2 = await leaseManager.acquireLease(tenantId, 'next-run', ttlMs, maxConcurrency);
       expect(r2.acquired).toBe(true);
     });
+
+    it('should reject renewOnly extension after a lease expires instead of resurrecting it', async () => {
+      const leaseManager = new RedisLeaseManager(redis);
+      const tenantId = 'tenant-lua-renew-only';
+      const maxConcurrency = 2;
+      const ttlMs = 80;
+
+      // Initial acquisition succeeds
+      const initial = await leaseManager.acquireLease(tenantId, 'stale-run', ttlMs, maxConcurrency);
+      expect(initial.acquired).toBe(true);
+
+      // Renew while active succeeds
+      const activeRenewal = await leaseManager.acquireLease(
+        tenantId,
+        'stale-run',
+        ttlMs,
+        maxConcurrency,
+        { renewOnly: true }
+      );
+      expect(activeRenewal.acquired).toBe(true);
+
+      // Wait for expiry
+      await new Promise((resolve) => setTimeout(resolve, 130));
+
+      // renewOnly must refuse to resurrect the expired lease even when slots are free
+      const expiredRenewal = await leaseManager.acquireLease(
+        tenantId,
+        'stale-run',
+        ttlMs,
+        maxConcurrency,
+        { renewOnly: true }
+      );
+      expect(expiredRenewal.acquired).toBe(false);
+    });
   });
 
   describe('2. Multi-Tenant Concurrency & Anti-Starvation (500 Jobs Flood)', () => {

@@ -4,12 +4,14 @@ import type { Pool } from '../db/client.js';
 import { Redis } from 'ioredis';
 import { createTenantRoutes } from './routes/tenants.js';
 import { createRunRoutes } from './routes/runs.js';
-import { createHealthRoutes } from './routes/health.js';
+import { createHealthRoutes, createReadinessRoutes } from './routes/health.js';
 
 export interface AppDependencies {
   pool: Pool;
   redis: Redis;
   apiKey?: string;
+  isShuttingDown?: () => boolean;
+  readinessTimeoutMs?: number;
 }
 
 function constantTimeEqual(a: string, b: string): boolean {
@@ -22,8 +24,15 @@ function constantTimeEqual(a: string, b: string): boolean {
 export function createApp(deps: AppDependencies): Hono {
   const app = new Hono();
 
-  // Root / Health (always public for platform probes & Docker healthchecks)
-  app.route('/health', createHealthRoutes(deps.pool, deps.redis));
+  // Public liveness & readiness probes (exempt from Bearer auth)
+  app.route('/health', createHealthRoutes());
+  app.route(
+    '/ready',
+    createReadinessRoutes(deps.pool, deps.redis, {
+      ...(deps.isShuttingDown ? { isShuttingDown: deps.isShuttingDown } : {}),
+      ...(deps.readinessTimeoutMs ? { probeTimeoutMs: deps.readinessTimeoutMs } : {}),
+    })
+  );
 
   // API v1
   const apiV1 = new Hono();

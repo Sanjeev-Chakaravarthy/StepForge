@@ -22,6 +22,24 @@ export interface LeaseAcquisitionResult {
   activeCount: number;
 }
 
+export interface AcquireLeaseOptions {
+  renewOnly?: boolean;
+}
+
+/**
+ * Derives a safe heartbeat interval strictly below `leaseTtlMs`
+ * (2s TTL -> 500ms, 5s TTL -> 1000ms, 15s TTL -> 3000ms).
+ */
+export function deriveHeartbeatIntervalMs(leaseTtlMs: number): number {
+  if (!Number.isFinite(leaseTtlMs) || leaseTtlMs < 2) {
+    throw new RangeError(`leaseTtlMs must be >= 2ms (received ${leaseTtlMs})`);
+  }
+  if (leaseTtlMs >= 5000) {
+    return Math.min(3000, Math.floor(leaseTtlMs / 5));
+  }
+  return Math.max(1, Math.floor(leaseTtlMs / 4));
+}
+
 export class RedisLeaseManager {
   private redis: Redis;
 
@@ -36,12 +54,14 @@ export class RedisLeaseManager {
   /**
    * Atomically evicts expired leases, verifies max_concurrency limit,
    * and grants or extends a worker lease.
+   * When `options.renewOnly` is true, only extends an existing non-expired lease.
    */
   public async acquireLease(
     tenantId: string,
     runId: string,
     ttlMs: number,
-    maxConcurrency: number
+    maxConcurrency: number,
+    options?: AcquireLeaseOptions
   ): Promise<LeaseAcquisitionResult> {
     const key = RedisLeaseManager.getTenantLeaseKey(tenantId);
     const now = Date.now();
@@ -53,7 +73,8 @@ export class RedisLeaseManager {
       runId,
       String(now),
       String(ttlMs),
-      String(maxConcurrency)
+      String(maxConcurrency),
+      options?.renewOnly ? '1' : '0'
     )) as [number, number];
 
     const [status, val] = result;

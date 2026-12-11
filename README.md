@@ -94,15 +94,15 @@ It guarantees reliable workflow completion, idempotent step-level retries across
   - If quota is exceeded, returns `0`. The worker immediately `XACK`s the stream message and places the task into a delayed retry sorted set (`stepforge:delayed_tasks`) handled by `DelayQueue` with decorrelated jitter, preventing noisy-neighbor starvation.
 
 ### 3. Step Checkpoint Memoization (`step.run`)
-- Workflows are structured as discrete, composable steps:
+- Workflows execute with **at-least-once step execution with transactional checkpointing and idempotency-key deduplication**:
   ```typescript
   const inventory = await step.run('reserve-inventory', async () => {
     return await api.reserveItems(run.input.items);
   });
   ```
 - Before executing any step, `step_checkpoints(run_id, step_key)` is checked.
-- If a completed checkpoint exists, its output is returned **immediately without re-executing `fn()`**, providing guaranteed zero duplicate external side effects across retries.
-- On cache miss, `fn()` executes and its output is atomically committed to PostgreSQL.
+- If a `COMPLETED` checkpoint exists, its output is returned **immediately without re-executing `fn()`**.
+- On cache miss, `fn()` executes and its output is atomically committed to PostgreSQL. **Crash boundary**: if a worker receives `SIGKILL` *after* `fn()` performs an external side effect and *before* the checkpoint commit completes, the step will re-execute on retry—downstream external APIs should still honor idempotency keys for end-to-end duplicate safety. Once the checkpoint commits, subsequent retries skip `fn()`.
 
 ### 4. Lease Reaping & Crash Recovery (`SIGKILL` / OOM)
 - While running, workers renew an active lease heartbeat every 3 seconds (updating Redis and PostgreSQL `runs.lease_expires_at`).
@@ -137,7 +137,7 @@ It guarantees reliable workflow completion, idempotent step-level retries across
 ### 7. Agent LLM & Tool Step Helpers (`step.llm` / `step.tool`)
 - **`step.llm(stepKey, fn, options?)`**: Tracks execution `latencyMs`, `model`, and `tokenUsage` (either via `helpers.recordUsage(...)` or inferred from `usage`/`tokenUsage`/`tokens` on the output) in `step_checkpoints.metadata` with `step_type = 'LLM'`.
 - **`step.tool(toolName, args, fn, options?)`**: Generates a deterministic canonical-JSON SHA-256 checkpoint key (`tool:<toolName>:<hash>`) unless overridden, recording `{ toolName, args, latencyMs, executedAt }` in `step_checkpoints.metadata` with `step_type = 'TOOL'`.
-- Both wrappers share the exact-once PostgreSQL checkpoint memoization path.
+- Both wrappers share the same at-least-once execution model with transactional PostgreSQL checkpoint memoization.
 
 ---
 
@@ -215,53 +215,115 @@ npm run inspect -- run <runId>
 
 ---
 
+## Production Deployment, Health Probes & Backup/Restore
+
+Designed for running on an **Azure VM** (or any Linux cloud VM) with Docker Engine and Docker Compose v2 so `stepforge` can mount `/var/run/docker.sock` and execute `step.runSandboxed()` containers directly.
+
+### 1. Pre-warm the Sandbox Base Image & Start the Stack
+```bash
+git clone https://github.com/Sanjeev-Chakaravarthy/StepForge.git && cd StepForge
+
+# Pre-pull the ephemeral sandbox image used by step.runSandboxed()
+docker pull node:20-alpine
+
+# Match host Docker socket GID when running StepForge as non-root `node`
+DOCKER_GID=$(stat -c '%g' /var/run/docker.sock 2>/dev/null || echo 0) \
+STEPFORGE_API_KEY="replace-with-a-strong-unique-32plus-char-key" \
+POSTGRES_PASSWORD="replace-with-strong-db-password" \
+DATABASE_URL="postgresql://stepforge:replace-with-strong-db-password@postgres:5432/stepforge" \
+docker compose -f docker-compose.prod.yml up -d --build
+```
+- **Network & container hardening**: [docker-compose.prod.yml](docker-compose.prod.yml) keeps PostgreSQL and Redis on an `internal: true` `backend` network with zero published host ports, binds `stepforge` to `127.0.0.1:${PORT:-3000}:3000`, sets CPU/memory/PID caps and `json-file` log rotation (`10m` × `3`), and runs as non-root `USER node` under `/sbin/tini` (`stop_grace_period: 30s`).
+- **Auth**: Enforces `Authorization: Bearer $STEPFORGE_API_KEY` across `/api/v1/*` whenever `STEPFORGE_API_KEY` is set.
+
+### 2. Health Probes & Graceful `SIGTERM` Drain
+- **`GET /health`** *(public liveness)*: Returns `200 OK` (`{ status: "ok", uptimeSeconds, timestamp }`) with no DB/Redis I/O so transient dependency blips do not cause container restart loops.
+- **`GET /ready`** *(public readiness)*: Queries PostgreSQL (`SELECT 1`) and Redis (`PING`) in parallel with a `1500ms` fail-fast timeout. Returns `200 OK` when healthy, `503 not_ready` if a dependency fails, and `503 shutting_down` immediately upon `SIGTERM`/`SIGINT` while HTTP sockets drain (`<= 5s`) and `Worker.stop()` finishes the active step and defers unstarted stream batch items back to `DelayQueue`.
+
+### 3. PostgreSQL Backup & Restore
+```bash
+# Dump PostgreSQL from docker-compose.prod.yml into backups/stepforge-<UTC>.sql
+./scripts/backup.sh
+
+# Restore from a dump file (fails fast via ON_ERROR_STOP=1)
+./scripts/restore.sh backups/stepforge-<UTC>.sql
+```
+
+### 4. Automatic HTTPS Reverse Proxy with Caddy + `sslip.io`
+Point an `sslip.io` hostname derived from your Azure VM public IP (e.g., `20.244.3.220` → `20-244-3-220.sslip.io`) to `localhost:3000` in `/etc/caddy/Caddyfile`:
+
+```caddyfile
+20-244-3-220.sslip.io {
+    reverse_proxy localhost:3000
+}
+```
+Reload Caddy to provision Let's Encrypt TLS automatically:
+```bash
+sudo systemctl reload caddy
+curl -s https://20-244-3-220.sslip.io/health
+curl -s https://20-244-3-220.sslip.io/ready
+```
+
+### 5. Cost-Saving Deallocation & IP Change Recovery
+- On Azure, **Stop (Deallocate)** the VM from the Azure Portal / CLI when idle so compute charges pause and cloud credits last longer.
+- Docker containers restart automatically (`restart: unless-stopped`) when the VM boots back up. If the VM receives a new dynamic public IP after deallocation, update `/etc/caddy/Caddyfile` with the new `https://<dashed-ip>.sslip.io` hostname and reload Caddy:
+  ```bash
+  sudo nano /etc/caddy/Caddyfile
+  sudo systemctl reload caddy
+  ```
+
+---
+
 ## API Reference
 
-### Create Tenant
-```http
-POST /api/v1/tenants
-Content-Type: application/json
+*(When `STEPFORGE_API_KEY` is set, include `-H "Authorization: Bearer $STEPFORGE_API_KEY"` on all `/api/v1/*` requests; `GET /health` remains public.)*
 
-{
-  "id": "tenant-corp-a",
-  "name": "Acme Corp",
-  "maxConcurrency": 5
-}
+### Create Tenant
+```bash
+curl -s -X POST http://localhost:3000/api/v1/tenants \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $STEPFORGE_API_KEY" \
+  -d '{
+    "id": "tenant-corp-a",
+    "name": "Acme Corp",
+    "maxConcurrency": 5
+  }'
 ```
 
 ### Submit Workflow Run (Idempotent)
-```http
-POST /api/v1/workflows/order-fulfillment/runs
-Content-Type: application/json
-Idempotency-Key: order-req-12345
-
-{
-  "tenantId": "tenant-corp-a",
-  "input": {
-    "orderId": "ORD-999",
-    "amount": 199.50
-  }
-}
+```bash
+curl -s -X POST http://localhost:3000/api/v1/workflows/order-fulfillment/runs \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $STEPFORGE_API_KEY" \
+  -H "Idempotency-Key: order-req-12345" \
+  -d '{
+    "tenantId": "tenant-corp-a",
+    "input": {
+      "orderId": "ORD-999",
+      "amount": 199.50
+    }
+  }'
 ```
 
 ### Approve or Reject a Paused (`WAITING_HUMAN`) Run
-```http
-POST /api/v1/runs/4f3b7d1e-2c8a-4d9f-9a1b-3e5c7d8f9a0b/approve
-Content-Type: application/json
-
-{
-  "gateKey": "confirm-refund-write",
-  "payload": {
-    "approvedBy": "ops-lead-alice",
-    "note": "Verified customer receipt"
-  }
-}
+```bash
+curl -s -X POST http://localhost:3000/api/v1/runs/4f3b7d1e-2c8a-4d9f-9a1b-3e5c7d8f9a0b/approve \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $STEPFORGE_API_KEY" \
+  -d '{
+    "gateKey": "confirm-refund-write",
+    "payload": {
+      "approvedBy": "ops-lead-alice",
+      "note": "Verified customer receipt"
+    }
+  }'
 ```
 *(Or `POST /api/v1/runs/:runId/reject` with the same body shape; `gateKey` is optional when there is a single pending gate.)*
 
 ### Query Run, Step Checkpoints & Approvals
-```http
-GET /api/v1/runs/4f3b7d1e-2c8a-4d9f-9a1b-3e5c7d8f9a0b
+```bash
+curl -s http://localhost:3000/api/v1/runs/4f3b7d1e-2c8a-4d9f-9a1b-3e5c7d8f9a0b \
+  -H "Authorization: Bearer $STEPFORGE_API_KEY"
 ```
 Response:
 ```json
@@ -323,13 +385,22 @@ npm test
 
 ### Test Suite Summary:
 ```
+ ✓ tests/unit/auth.test.ts (3 tests)
+   - Optional Bearer auth middleware (open when STEPFORGE_API_KEY unset/blank, 401 on /api/v1/*, /health & /ready public)
+
+ ✓ tests/unit/health.test.ts (4 tests)
+   - Separate /health (liveness) vs /ready (dependency + shutting_down readiness) and probe fail-fast timeout
+
+ ✓ tests/unit/lease.test.ts (4 tests)
+   - Enforces heartbeat_interval < lease_ttl invariant, scaled defaults, and LeaseReaper bounds
+
  ✓ tests/integration/slice1.test.ts (11 tests)
    - Schema creation, constraints, partial indexes
    - Idempotency key handling and deduplication
    - Outbox polling with FOR UPDATE SKIP LOCKED and available_at backoff delay
 
- ✓ tests/integration/slice2.test.ts (5 tests)
-   - Atomic Redis Lua lease acquisition and automatic expiration purging
+ ✓ tests/integration/slice2.test.ts (6 tests)
+   - Atomic Redis Lua lease acquisition, renewOnly expiry protection, and automatic expiration purging
    - 500-job flood: Tenant A adheres strictly to max_concurrency = 2
    - Anti-starvation: Tenant B executes unhindered despite Tenant A flood
    - Lease reaper crash recovery and dead-letter queueing
@@ -337,30 +408,32 @@ npm test
  ✓ tests/integration/slice3.chaos.test.ts (1 test)
    - Process-level chaos test: OS child worker killed via SIGKILL mid-step
    - Lease reaper recovery by healthy worker
-   - Proves Steps 1 & 2 execute strictly once (zero duplicate external side effects)
+   - Proves already-checkpointed Steps 1 & 2 do not re-execute on post-SIGKILL recovery
 
  ✓ tests/integration/slice4.sandbox.test.ts (4 tests)
-   - Docker sandbox stdin/stdout JSON protocol
-   - Hard timeout kill enforcement
+   - Docker sandbox stdin/stdout JSON protocol (cpus, memory, pids-limit, read-only rootfs, tmpfs)
+   - Hard timeout kill enforcement (docker kill)
    - --network=none air-gap isolation
    - Durable step memoization of sandboxed outputs
 
  ✓ tests/integration/slice5.agent.test.ts (3 tests)
    - Idempotent 002_agent_runtime.sql migration (WAITING_HUMAN, run_approvals, checkpoint metadata)
    - Full AI agent HITL flow: step.llm -> step.tool -> step.waitForApproval -> /approve -> step.runSandboxed -> COMPLETED
-   - Verifies Redis active leases drop to 0 in WAITING_HUMAN (no blocking) and prior LLM/tool steps execute strictly once
+   - Verifies Redis active leases drop to 0 in WAITING_HUMAN (no blocking) and already-checkpointed LLM/tool steps do not re-execute
    - /reject resumption and DEAD_LETTER handling
 
- ✓ tests/integration/runtime.e2e.test.ts (2 tests)
+ ✓ tests/integration/runtime.e2e.test.ts (3 tests)
    - Wired startRuntime() executing queued runs to COMPLETED via echo handler
    - Spawning server/index.ts dev process, completing runs, and exiting 0 cleanly on SIGTERM
+   - Worker.stop() draining active step while deferring unstarted batch messages to DelayQueue
 
  ✓ tests/integration/cli.inspect.test.ts (4 tests)
    - Read-only CLI inspection (runs table, run summary + checkpoints/approvals, pending-approvals curl output)
 
- Test Files  7 passed (7)
-      Tests  30 passed (30)
+ Test Files  10 passed (10)
+      Tests  43 passed (43)
 ```
+*(Production stack configuration also validated via `docker compose -f docker-compose.prod.yml config`, and container runtime verified end-to-end with `stepforge:local` against PostgreSQL 16 + Redis 7.)*
 
 ---
 
@@ -395,3 +468,40 @@ Results from a 30-second noisy-neighbor run against `localhost:3000` (`k6 v2.4.0
 | `tenant_a_flood` (`http_req_duration`) | 50 iters/s | 4.46ms | 4.23ms | 6.12ms | 6.73ms | — | 14.39ms |
 | `tenant_b_steady` (`http_req_duration`) | 5 iters/s | 3.81ms | 3.70ms | 4.52ms | 4.70ms | 7.85ms | 16.51ms |
 | Overall `iteration_duration` | ~55.10 req/s | 4.90ms | — | — | 7.41ms | — | 18.18ms |
+
+---
+
+## Level 1 Crash-Recovery Benchmark
+
+To empirically validate lease/heartbeat safety and quantify crash-recovery latency under real OS process kills (`SIGKILL`), [experiments/level1-lease-recovery/](experiments/level1-lease-recovery/README.md) sweeps **3 lease TTLs** (`2s`, `5s`, `15s` with scaled heartbeats `500ms`, `1s`, `3s`) × **3 worker `SIGKILL` rates** (`0%`, `10%`, `25%`) across **5 independent trials per configuration** after warm-up (`45` trials, `450` total workflow runs).
+
+```bash
+npx tsx experiments/level1-lease-recovery/run.ts
+```
+
+- **Environment**: `Apple M4` (`10` cores, `16,384 MB` RAM), `darwin 27.2.0` (`arm64`), `Node v26.14.0`, `PostgreSQL 16.16` + `Redis 7.4.12` (Testcontainers)
+- **Raw artifacts**: [experiments/level1-lease-recovery/results/level1-2026-12-09T09-07-50-341Z.csv](experiments/level1-lease-recovery/results/level1-2026-12-09T09-07-50-341Z.csv) and [experiments/level1-lease-recovery/results/level1-2026-12-09T09-07-50-341Z.json](experiments/level1-lease-recovery/results/level1-2026-12-09T09-07-50-341Z.json)
+
+### 9-Configuration Summary (`5` trials / `50` runs per cell)
+
+| `lease_ttl_ms` | `heartbeat_ms` | `reaper_ms` | `crash_rate` | Completed | DLQ Rate | Crashes / Recovered | False Positives | Post-Ckpt Duplicates | Pre-Ckpt Re-execs | Latency p50 / p95 / p99 (ms) | Reclaim Delay p50 / p95 (ms) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2000 | 500 | 250 | 0% | 50/50 | 0.00 | 0 / 0 | 0 | 0 | 0 | 727 / 2353 / 2360 | 0 / 0 |
+| 2000 | 500 | 250 | 10% | 50/50 | 0.00 | 5 / 5 | 0 | 0 | 5 | 1098 / 2692 / 3746 | 2020 / 2156 |
+| 2000 | 500 | 250 | 25% | 49/50 | 0.02 | 14 / 14 | 0 | 0 | 13 | 1377 / 5318 / 6397 | 2100 / 2169 |
+| 5000 | 1000 | 500 | 0% | 50/50 | 0.00 | 0 / 0 | 0 | 0 | 0 | 439 / 711 / 717 | 0 / 0 |
+| 5000 | 1000 | 500 | 10% | 50/50 | 0.00 | 9 / 9 | 0 | 0 | 9 | 568 / 6309 / 11436 | 5376 / 5430 |
+| 5000 | 1000 | 500 | 25% | 50/50 | 0.00 | 10 / 10 | 0 | 0 | 10 | 570 / 6226 / 6243 | 5116 / 5398 |
+| 15000 | 3000 | 1000 | 0% | 50/50 | 0.00 | 0 / 0 | 0 | 0 | 0 | 435 / 717 / 721 | 0 / 0 |
+| 15000 | 3000 | 1000 | 10% | 50/50 | 0.00 | 7 / 7 | 0 | 0 | 7 | 562 / 16296 / 16427 | 15548 / 16087 |
+| 15000 | 3000 | 1000 | 25% | 49/50 | 0.02 | 20 / 20 | 0 | 0 | 19 | 842 / 32368 / 46479 | 15549 / 15929 |
+
+### Key Trade-offs Observed
+- **Zero false-positive reclamations**: `false_positive_reclamations = 0` across all `450` runs (`45` trials), confirming `heartbeat_interval < lease_ttl` prevents healthy workers from losing leases.
+- **Zero post-checkpoint duplicates**: `post_checkpoint_duplicates = 0` across all `65` injected `SIGKILL` crashes; committed `step_checkpoints` never re-executed on recovery.
+- **Pre-checkpoint crash window**: `SIGKILL` injected inside an uncommitted step caused `63` pre-checkpoint re-executions across `65` crashes (while `2` runs exhausted `max_attempts` at `25%` crash rate and landed in `DEAD_LETTER`), empirically demonstrating **at-least-once step execution** before checkpoint commit.
+- **Recovery latency vs. lease TTL**: Median lease reclamation delay scaled directly with `lease_ttl_ms` (`2020–2100ms` at `2s`, `5116–5376ms` at `5s`, `15548–15549ms` at `15s`), trading off tail recovery latency (`p95` under `25%` crash rate: `5318ms` at `2s` vs. `32368ms` at `15s`) against lower heartbeat/reaper churn on longer leases.
+
+### Future Benchmarks / Roadmap
+- **Level 2 — Multi-Tenant Noisy-Neighbor Fairness Sweep (Planned)**: Multi-trial throughput/p95/p99 latency sweep across skewed `max_concurrency` allocations and burst flood ratios under active workers.
+- **Level 3 — Ephemeral Sandbox Isolation & Overhead Benchmark (Planned)**: Multi-trial latency, cold-start overhead, memory/PID enforcement, and timeout-kill scaling across concurrent `step.runSandboxed()` workloads.

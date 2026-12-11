@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { Redis } from 'ioredis';
 import type { Pool } from '../db/client.js';
-import { RedisLeaseManager } from '../redis/lease.js';
+import { deriveHeartbeatIntervalMs, RedisLeaseManager } from '../redis/lease.js';
 import type { Run, Tenant } from '../types/domain.js';
 import { DelayQueue } from './delay_queue.js';
 import {
@@ -48,10 +48,27 @@ export class Worker {
   private registry?: WorkflowRegistry;
 
   private isRunning: boolean = false;
-  private activeHeartbeats: Map<string, NodeJS.Timeout> = new Map();
+  private isStopping: boolean = false;
+  private activeHeartbeats: Map<string, () => void> = new Map();
   private processingPromise: Promise<void> | null = null;
 
   constructor(pool: Pool, redis: Redis, options?: WorkerOptions) {
+    const leaseTtlMs = options?.leaseTtlMs ?? 10000;
+    if (!Number.isFinite(leaseTtlMs) || leaseTtlMs < 2) {
+      throw new RangeError(`leaseTtlMs must be >= 2ms (received ${leaseTtlMs})`);
+    }
+
+    const heartbeatIntervalMs =
+      options?.heartbeatIntervalMs ?? deriveHeartbeatIntervalMs(leaseTtlMs);
+    if (!Number.isFinite(heartbeatIntervalMs) || heartbeatIntervalMs <= 0) {
+      throw new RangeError(`heartbeatIntervalMs must be > 0 (received ${heartbeatIntervalMs})`);
+    }
+    if (heartbeatIntervalMs >= leaseTtlMs) {
+      throw new RangeError(
+        `heartbeatIntervalMs (${heartbeatIntervalMs}) must be strictly less than leaseTtlMs (${leaseTtlMs})`
+      );
+    }
+
     this.pool = pool;
     this.redis = redis;
     this.leaseManager = new RedisLeaseManager(redis);
@@ -61,8 +78,8 @@ export class Worker {
     this.workerId = options?.workerId ?? `worker-${crypto.randomUUID().slice(0, 8)}`;
     this.streamKey = options?.streamKey ?? 'stepforge:stream:tasks';
     this.groupName = options?.groupName ?? 'stepforge:workers';
-    this.leaseTtlMs = options?.leaseTtlMs ?? 10000;
-    this.heartbeatIntervalMs = options?.heartbeatIntervalMs ?? 3000;
+    this.leaseTtlMs = leaseTtlMs;
+    this.heartbeatIntervalMs = heartbeatIntervalMs;
     this.batchSize = options?.batchSize ?? 10;
     this.blockTimeoutMs = options?.blockTimeoutMs ?? 500;
     this.handler = options?.handler ?? (async () => ({ success: true }));
@@ -85,6 +102,7 @@ export class Worker {
   public async start(): Promise<void> {
     if (this.isRunning) return;
     this.isRunning = true;
+    this.isStopping = false;
     await this.initGroup();
     if (this.ownsDelayQueue) {
       this.delayQueue.start();
@@ -104,21 +122,23 @@ export class Worker {
   }
 
   public async stop(): Promise<void> {
+    this.isStopping = true;
     this.isRunning = false;
-    if (this.ownsDelayQueue) {
-      await this.delayQueue.stop();
-    }
 
     if (this.processingPromise) {
       await this.processingPromise;
       this.processingPromise = null;
     }
 
-    // Clear any leftover heartbeat timers after in-flight batch settles
-    for (const [runId, timer] of this.activeHeartbeats.entries()) {
-      clearInterval(timer);
-      this.activeHeartbeats.delete(runId);
+    if (this.ownsDelayQueue) {
+      await this.delayQueue.stop();
     }
+
+    // Clear any leftover heartbeat timers after in-flight batch settles
+    for (const stopHeartbeat of this.activeHeartbeats.values()) {
+      stopHeartbeat();
+    }
+    this.activeHeartbeats.clear();
   }
 
   /**
@@ -147,6 +167,10 @@ export class Worker {
 
     for (const [, messages] of rawStreams) {
       for (const [messageId, fields] of messages) {
+        if (this.isStopping) {
+          await this.deferUnstartedMessage(messageId, fields);
+          continue;
+        }
         processedCount++;
         await this.handleStreamMessage(messageId, fields);
       }
@@ -155,7 +179,13 @@ export class Worker {
     return processedCount;
   }
 
-  private async handleStreamMessage(messageId: string, fields: string[]): Promise<void> {
+  private parseStreamMessage(fields: string[]): {
+    eventId: string;
+    tenantId: string;
+    eventType: string;
+    payload: Record<string, unknown>;
+    runId: string;
+  } {
     const parsedFields: Record<string, string> = {};
     for (let i = 0; i < fields.length; i += 2) {
       const k = fields[i];
@@ -177,6 +207,37 @@ export class Worker {
     }
 
     const runId = (payload.run_id as string) || '';
+    return { eventId, tenantId, eventType, payload, runId };
+  }
+
+  /**
+   * Requeues an already-read stream entry back to DelayQueue before XACK when
+   * shutdown interrupts a fetched batch, preventing unstarted jobs from launching
+   * or stranding in the consumer PEL.
+   */
+  private async deferUnstartedMessage(messageId: string, fields: string[]): Promise<void> {
+    const { eventId, tenantId, eventType, payload, runId } = this.parseStreamMessage(fields);
+    try {
+      if (runId && tenantId) {
+        await this.delayQueue.schedule(
+          {
+            eventId,
+            tenantId,
+            eventType,
+            payload,
+          },
+          0
+        );
+      }
+      await this.redis.xack(this.streamKey, this.groupName, messageId);
+    } catch (err: any) {
+      if (err?.message?.includes('Connection is closed')) return;
+      console.error(`[Worker ${this.workerId}] Failed to defer unstarted message ${messageId}:`, err);
+    }
+  }
+
+  private async handleStreamMessage(messageId: string, fields: string[]): Promise<void> {
+    const { eventId, tenantId, eventType, payload, runId } = this.parseStreamMessage(fields);
     if (!runId || !tenantId) {
       await this.redis.xack(this.streamKey, this.groupName, messageId);
       return;
@@ -217,12 +278,9 @@ export class Worker {
       return;
     }
 
-    // Lease acquired! ACK message from stream
-    await this.redis.xack(this.streamKey, this.groupName, messageId);
-
     const expireAtMs = leaseResult.expireAtMs ?? Date.now() + this.leaseTtlMs;
 
-    // 3. Transition Postgres run status to RUNNING
+    // 3. Transition Postgres run status to RUNNING BEFORE XACK so crashes never strand QUEUED runs
     const { rows: updatedRunRows } = await this.pool.query<Run>(
       `UPDATE runs
        SET status = 'RUNNING'::run_status,
@@ -235,6 +293,9 @@ export class Worker {
       [this.workerId, expireAtMs, runId]
     );
 
+    // Acknowledge stream message after PostgreSQL has durably claimed RUNNING ownership
+    await this.redis.xack(this.streamKey, this.groupName, messageId);
+
     const run = updatedRunRows[0];
     if (!run) {
       // Run was cancelled or already in an invalid state; release lease and exit
@@ -242,37 +303,76 @@ export class Worker {
       return;
     }
 
-    // 4. Start periodic lease heartbeat
-    const heartbeatTimer = setInterval(async () => {
-      try {
-        const renewal = await this.leaseManager.acquireLease(
-          tenantId,
-          runId,
-          this.leaseTtlMs,
-          maxConcurrency
-        );
-        if (renewal.acquired && renewal.expireAtMs) {
-          await this.pool.query(
+    // 4. Start sequential lease heartbeat (renewOnly + Postgres rowCount ownership check)
+    let heartbeatStopped = false;
+    let heartbeatTimer: NodeJS.Timeout | null = null;
+
+    const stopHeartbeat = () => {
+      heartbeatStopped = true;
+      if (heartbeatTimer) {
+        clearTimeout(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      this.activeHeartbeats.delete(runId);
+    };
+
+    const scheduleHeartbeat = () => {
+      if (heartbeatStopped) return;
+      heartbeatTimer = setTimeout(async () => {
+        if (heartbeatStopped) return;
+        try {
+          const renewal = await this.leaseManager.acquireLease(
+            tenantId,
+            runId,
+            this.leaseTtlMs,
+            maxConcurrency,
+            { renewOnly: true }
+          );
+          if (!renewal.acquired || !renewal.expireAtMs) {
+            stopHeartbeat();
+            return;
+          }
+
+          const pgResult = await this.pool.query(
             `UPDATE runs
              SET lease_expires_at = TO_TIMESTAMP($1 / 1000.0),
                  updated_at = NOW()
              WHERE id = $2 AND status = 'RUNNING' AND current_lease_worker_id = $3`,
             [renewal.expireAtMs, runId, this.workerId]
           );
-        }
-      } catch (err) {
-        console.error(`[Worker ${this.workerId}] Heartbeat renewal failed for run ${runId}:`, err);
-      }
-    }, this.heartbeatIntervalMs);
 
-    this.activeHeartbeats.set(runId, heartbeatTimer);
+          if (pgResult.rowCount === 0) {
+            stopHeartbeat();
+            await this.leaseManager.releaseLease(tenantId, runId).catch(() => {});
+            return;
+          }
+        } catch (err: any) {
+          if (
+            heartbeatStopped ||
+            err?.message?.includes('Connection is closed') ||
+            err?.message?.includes('Cannot use a pool after calling end')
+          ) {
+            stopHeartbeat();
+            return;
+          }
+          console.error(`[Worker ${this.workerId}] Heartbeat renewal failed for run ${runId}:`, err);
+        } finally {
+          if (!heartbeatStopped) {
+            scheduleHeartbeat();
+          }
+        }
+      }, this.heartbeatIntervalMs);
+      heartbeatTimer.unref?.();
+    };
+
+    this.activeHeartbeats.set(runId, stopHeartbeat);
+    scheduleHeartbeat();
 
     // 5. Execute workflow handler
     try {
       const stepContext = new DurableStepContext(this.pool, run.id, {
         onSuspend: async () => {
-          clearInterval(heartbeatTimer);
-          this.activeHeartbeats.delete(runId);
+          stopHeartbeat();
           await this.leaseManager.releaseLease(tenantId, runId);
         },
       });
@@ -280,8 +380,7 @@ export class Worker {
       const output = await workflowFn(run, stepContext);
 
       // Stop heartbeat
-      clearInterval(heartbeatTimer);
-      this.activeHeartbeats.delete(runId);
+      stopHeartbeat();
 
       // Transition to COMPLETED
       await this.pool.query(
@@ -296,8 +395,7 @@ export class Worker {
       );
     } catch (handlerErr: any) {
       // Stop heartbeat
-      clearInterval(heartbeatTimer);
-      this.activeHeartbeats.delete(runId);
+      stopHeartbeat();
 
       // Clean HITL suspension: gate & WAITING_HUMAN state are already committed
       if (handlerErr instanceof RunSuspendedError) {
